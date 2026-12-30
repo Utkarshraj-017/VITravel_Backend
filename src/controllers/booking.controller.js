@@ -44,11 +44,7 @@ const createBookingController = async (req, res) => {
                 throw createHttpError(400, "Ride is no longer available");
             }
 
-            const rideDateTime = new Date(
-                `${ride.date.toISOString().split("T")[0]}T${ride.time}`
-            );
-
-            if (rideDateTime <= new Date()) {
+            if (!ride.departureAt || ride.departureAt <= new Date()) {
                 throw createHttpError(400, "Ride has already started or completed");
             }
 
@@ -249,11 +245,7 @@ const cancelBookingController = async (req, res) => {
                 throw createHttpError(400, "Ride is no longer available");
             }
 
-            const rideDateTime = new Date(
-                `${ride.date.toISOString().split("T")[0]}T${ride.time}`
-            );
-
-            if (rideDateTime <= new Date()) {
+            if (!ride.departureAt || ride.departureAt <= new Date()) {
                 throw createHttpError(400, "Ride has already started");
             }
 

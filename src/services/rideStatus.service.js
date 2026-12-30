@@ -5,23 +5,14 @@ const mongoose = require("mongoose");
 // Move expired active rides to completed. The status condition prevents
 // cancelled rides from being overwritten as completed.
 const completeExpiredRides = async () => {
-    const activeRides = await rideModel
-        .find({ status: "active" })
-        .select("_id date time")
+    const now = new Date();
+    const expiredRides = await rideModel
+        .find({ status: "active", departureAt: { $lte: now } })
+        .select("_id")
         .lean();
-    const currentTime = new Date();
 
-    const expiredRides = activeRides.filter((ride) => {
-        const rideDateTime = new Date(
-            `${ride.date.toISOString().split("T")[0]}T${ride.time}`
-        );
-
-        return !Number.isNaN(rideDateTime.getTime()) && rideDateTime <= currentTime;
-    });
-    const expiredRideIds = expiredRides.map((ride) => ride._id);
-
-    if (expiredRideIds.length === 0) {
-        return { modifiedCount: 0 };
+    if (expiredRides.length === 0) {
+        return { modifiedCount: 0, bookingModifiedCount: 0 };
     }
 
     const session = await mongoose.startSession();
@@ -29,42 +20,24 @@ const completeExpiredRides = async () => {
     let completedBookingCount = 0;
 
     try {
-        // Ride completion and booking completion must be committed together.
-        // Otherwise a failure between the two writes leaves the ride and its
-        // bookings reporting different lifecycle states.
         await session.withTransaction(async () => {
-            for (const expiredRide of expiredRides) {
-                // Recheck the original date/time as well as status. If the
-                // creator rescheduled the ride while this job was running,
-                // this update will not complete the newly scheduled ride.
+            // withTransaction can retry, so reset the counters each attempt
+            completedRideCount = 0;
+            completedBookingCount = 0;
+
+            for (const { _id } of expiredRides) {
+                // rechecking departureAt skips rides rescheduled meanwhile
                 const completedRide = await rideModel.findOneAndUpdate(
-                    {
-                        _id: expiredRide._id,
-                        status: "active",
-                        date: expiredRide.date,
-                        time: expiredRide.time
-                    },
-                    {
-                        $set: { status: "completed" }
-                    },
-                    {
-                        new: true,
-                        session
-                    }
+                    { _id, status: "active", departureAt: { $lte: now } },
+                    { $set: { status: "completed" } },
+                    { new: true, session }
                 );
 
-                if (!completedRide) {
-                    continue;
-                }
+                if (!completedRide) continue;
 
                 const bookingUpdate = await bookingModel.updateMany(
-                    {
-                        ride: expiredRide._id,
-                        status: "confirmed"
-                    },
-                    {
-                        $set: { status: "completed" }
-                    },
+                    { ride: _id, status: "confirmed" },
+                    { $set: { status: "completed" } },
                     { session }
                 );
 

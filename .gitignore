@@ -37,3 +37,7 @@ Thumbs.db
 # Temporary files
 tmp/
 temp/
+
+#codex
+.codex*
+deliverables
