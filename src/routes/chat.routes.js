@@ -4,6 +4,9 @@ const chatServiceAuthMiddleware = require("../middlewares/chatServiceAuth.middle
 const chatController = require("../controllers/chat.controller");
 
 const router = express.Router();
+const { streamChatEvents } = require("../services/chatEvents.service");
+
+router.get("/membership/events", chatServiceAuthMiddleware, streamChatEvents);
 
 // Browser-facing route. The token is scoped to the authenticated user. OueChat
 // checks membership separately for every requested ride and operation.

@@ -31,6 +31,7 @@ app.get("/", (req,res)=>{
 app.use("/api/auth", require("./routes/auth.routes"));
 
 app.use("/api/rides", require("./routes/ride.routes"));
+app.use("/api/places", require("./routes/places.routes"));
 
 app.use("/api/user", require("./routes/user.routes"));
 

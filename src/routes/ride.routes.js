@@ -18,5 +18,6 @@ router.patch("/rides/:id",authMiddleware,rideController.updateRideController);
 
 router.patch("/rides/:id/cancel",authMiddleware,rideController.cancelRideController);
 
+router.get("/search", authMiddleware, rideController.searchRidesController);
 
 module.exports = router;

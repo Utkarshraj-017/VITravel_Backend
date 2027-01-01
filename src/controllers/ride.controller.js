@@ -10,6 +10,31 @@ const createHttpError = (statusCode, message) => {
     return error;
 };
 
+// Validating placeSchema (google maps location)
+const isPlace = (p) =>
+    Boolean(p?.placeId && p?.label && p?.location?.coordinates?.length === 2 &&
+        (p.coordinatesExpireAt === undefined || new Date(p.coordinatesExpireAt) > new Date()));
+
+// Check before Mongoose can normalize an impossible day into the next month.
+const isCalendarDate = value => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+};
+
+const isNumeric = value =>
+    (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) &&
+    Number.isFinite(Number(value));
+
+const isPrice = value => isNumeric(value) && Number(value) > 0;
+
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const errorStatus = (error) =>
+    ["ValidationError", "CastError"].includes(error.name) ? 400 : 500;
+
+//----------------------------------------------------------------------
+
 const createRideController = async (req, res) => {
     try {
         const {
@@ -22,151 +47,102 @@ const createRideController = async (req, res) => {
         } = req.body;
 
         // validating the required fields
-        if (!from || !destination || !date || !time || availableSeats == null || price == null) {
-            return res.status(400).json({ message: "All fields are required" });
+        const seats = Number(availableSeats);
+        if (!Number.isInteger(seats) || seats < 1 || !isPrice(price)) {
+            return res.status(400).json({ message: "Invalid seats or price" });
         }
-        // validating the Seats and price
-        if (availableSeats <= 0 || price <= 0) {
-            return res.status(400).json({ message: "Available seats and price must be greater than 0" });
+        if (!isCalendarDate(date)) {
+            return res.status(400).json({ message: "Invalid date" });
         }
-        // validating same from and destination
-        if (from.trim().toLowerCase() === destination.trim().toLowerCase()) {
-            return res.status(400).json({
-                message: "Source and destination cannot be the same"
-            });
+        if (!isPlace(from) || !isPlace(destination)) {
+            return res.status(400).json({ message: "Select source and destination from the suggestions" });
         }
-
-        // validating date and time
-        const rideDateTime = new Date(`${date}T${time}`);
-
-        if (isNaN(rideDateTime.getTime())) {
-            return res.status(400).json({
-                message: "Invalid date or time"
-            });
+        if (from.placeId === destination.placeId) {
+            return res.status(400).json({ message: "Source and destination cannot be the same" });
         }
 
-        if (rideDateTime <= new Date()) {
-            return res.status(400).json({
-                message: "Ride date and time must be in the future"
-            });
-        }
-
-        // getting the creator id from the request object : It is set in the auth middleware after verifying the token
-        const creatorId = req.user._id;
-
-        // creating ride
         const newRide = new rideModel({
-            from,
-            destination,
-            date,
-            time,
-            availableSeats,
+            from, destination, date, time,
+            availableSeats: seats,
             price,
-            creator: creatorId
+            creator: req.user._id
         });
+
+        await newRide.validate(); // runs the hook that builds departureAt
+        if (!newRide.departureAt || newRide.departureAt <= new Date()) {
+            return res.status(400).json({ message: "Enter a valid future date and time" });
+        }
 
         await newRide.save();
         return res.status(201).json(newRide);
     }
     catch (error) {
-        return res.status(500).json({ message: error.message });
+        return res.status(errorStatus(error)).json({ message: error.message });
     }
 };
+
+//--------------------------------------------------------------------
+
+function applySeatAndPriceFilters(filter, { availableSeats, minPrice, maxPrice }) {
+    if (availableSeats !== undefined) {
+        const seats = Number(availableSeats);
+        if (!isNumeric(availableSeats) || !Number.isSafeInteger(seats) || seats < 0) {
+            return "Available seats must be a non-negative whole number";
+        }
+        filter.availableSeats.$gte = seats;
+    }
+    if (minPrice !== undefined || maxPrice !== undefined) {
+        const invalid = value => value !== undefined && (!isNumeric(value) || Number(value) < 0);
+        if (invalid(minPrice) || invalid(maxPrice) || Number(minPrice) > Number(maxPrice)) {
+            return "Invalid price range";
+        }
+        filter.price = {};
+        if (minPrice !== undefined) filter.price.$gte = Number(minPrice);
+        if (maxPrice !== undefined) filter.price.$lte = Number(maxPrice);
+    }
+}
 
 const getAllRidesController = async (req, res) => {
     try {
 
         // 1. Get optional filters from req.query
         // any parameters not provided will be undefined 
-        const { from, destination, date, availableSeats, minPrice, maxPrice } = req.query;
+        const { from, destination, date } = req.query;
 
         const filter = {
             status: "active",
-            availableSeats: { $gt: 0 }
+            availableSeats: { $gt: 0 },
+            departureAt: { $gt: new Date() }
+        };
 
-        }
-        // 2. Add filters to the filter object if they are provided
-        if (from) {
-            filter.from = {
-                $regex: from,
-                $options: "i"   // case-insensitive search
-            };
-        }
+        if (from) filter["from.label"] = { $regex: escapeRegex(from), $options: "i" };
+        if (destination) filter["destination.label"] = { $regex: escapeRegex(destination), $options: "i" };
 
-        if (destination) {
-            filter.destination = {
-                $regex: destination,
-                $options: "i"
-            };
-        }
 
-        if (availableSeats !== undefined) {
-            const minimumSeats = Number(availableSeats);
+        const error = applySeatAndPriceFilters(filter, req.query);
+        if (error) return res.status(400).json({ message: error });
 
-            if (!Number.isFinite(minimumSeats) || minimumSeats < 0) {
-                return res.status(400).json({
-                    message: "Available seats must be a non-negative number"
-                });
+        if (date !== undefined) {
+            if (!isCalendarDate(date)) {
+                return res.status(400).json({ message: "Invalid date" });
             }
-
-            filter.availableSeats = {
-                // Active ride listings must always have at least one seat,
-                // even when the requested minimum is zero.
-                $gt: 0,
-                $gte: minimumSeats
-            };
-        }
-
-        if (minPrice || maxPrice) {
-            filter.price = {};
-
-            if (minPrice) {
-                filter.price.$gte = Number(minPrice);
-            }
-
-            if (maxPrice) {
-                filter.price.$lte = Number(maxPrice);
-            }
-        }
-
-        // Date filter
-        if (date) {
             const startDate = new Date(date);
-            const endDate = new Date(date);
-
-            endDate.setDate(endDate.getDate() + 1);
-
             filter.date = {
                 $gte: startDate,
-                $lt: endDate
+                $lt: new Date(startDate.getTime() + 86400000)
             };
         }
 
-
         const rides = await rideModel
-            .find(filter)                           // find rides based on the filter
-            .populate("creator", "name username")   // populate or display creator details with only name and username
-            .sort({ date: 1, time: 1 });            // sort rides by date and time in ascending order
+            .find(filter)
+            .populate("creator", "name username")
+            .sort({ departureAt: 1 });
 
-        // The status service normally marks expired rides as completed. This
-        // application-side filter also hides them between service executions.
-        const currentTime = new Date();
-        const availableRides = rides.filter((ride) => {
-            const rideDateTime = new Date(
-                `${ride.date.toISOString().split("T")[0]}T${ride.time}`
-            );
+        return res.status(200).json({ count: rides.length, rides });
 
-            return rideDateTime > currentTime;
-        });
-
-        return res.status(200).json({
-            count: availableRides.length,
-            rides: availableRides
-        });
-
-
-    } catch (error) {
-        return res.status(500).json({
+    }
+    catch (error) {
+        return res.status(errorStatus(error)).json({
             message: error.message
         });
     }
@@ -217,7 +193,7 @@ const getRideByIdController = async (req, res) => {
         return res.status(200).json(ride);
 
     } catch (error) {
-        return res.status(500).json({
+        return res.status(error).json({
             message: error.message
         });
     }
@@ -260,78 +236,44 @@ const updateRideController = async (req, res) => {
             });
         }
 
-        // Only active rides can be updated
-        if (ride.status !== "active") {
+        // Check the original departure before applying any reschedule.
+        if (ride.status !== "active" || !ride.departureAt || ride.departureAt <= new Date()) {
             return res.status(400).json({
-                message: "Only active rides can be updated"
+                message: "Only upcoming active rides can be updated"
             });
         }
 
-        // Validate available seats
-        const requestedAvailableSeats = availableSeats !== undefined
-            ? Number(availableSeats)
-            : undefined;
-
-        if (availableSeats !== undefined && (isNaN(requestedAvailableSeats) || requestedAvailableSeats < 0)) {
-            return res.status(400).json({
-                message: "Available seats must be a non-negative number"
-            });
-        }
-
-        // Do not let an update reduce the ride's remaining seat inventory
-        // below the number of passengers already recorded on the ride. This
-        // protects existing passengers from being made impossible by a later
-        // capacity edit.
-        const passengerCount = ride.passengers?.length ?? 0;
-        if (requestedAvailableSeats !== undefined && requestedAvailableSeats < passengerCount) {
-            return res.status(400).json({
-                message: "Available seats cannot be less than the current passenger count"
-            });
+        const { expectedAvailableSeats } = req.body;
+        const requestedAvailableSeats = Number(availableSeats);
+        if (availableSeats !== undefined) {
+            if (!isNumeric(availableSeats) || !Number.isSafeInteger(requestedAvailableSeats) ||
+                requestedAvailableSeats < 0 || !Number.isSafeInteger(expectedAvailableSeats) ||
+                expectedAvailableSeats < 0) {
+                return res.status(400).json({
+                    message: "Provide both availableSeats and expectedAvailableSeats as non-negative whole numbers"
+                });
+            }
+            if (ride.availableSeats !== expectedAvailableSeats) {
+                return res.status(409).json({ message: "Seat availability changed. Refresh the ride and try again." });
+            }
         }
 
         // Validate price
-        if (price !== undefined && (isNaN(Number(price)) || Number(price) <= 0)) {
+        if (price !== undefined && !isPrice(price)) {
             return res.status(400).json({
                 message: "Price must be greater than 0"
             });
         }
 
-        // Use updated value if provided, otherwise existing value
-        const updatedFrom = from ?? ride.from;
-        const updatedDestination = destination ?? ride.destination;
-
-        // Source and destination cannot be the same
-        if (updatedFrom.trim().toLowerCase() === updatedDestination.trim().toLowerCase()) {
-            return res.status(400).json({
-                message: "Source and destination cannot be the same"
-            });
+        // validate places
+        if ((from !== undefined && !isPlace(from)) ||
+            (destination !== undefined && !isPlace(destination))) {
+            return res.status(400).json({ message: "Invalid source or destination" });
+        }
+        if ((from ?? ride.from).placeId === (destination ?? ride.destination).placeId) {
+            return res.status(400).json({ message: "Source and destination cannot be the same" });
         }
 
-        // Validate updated date and time
-        if (date !== undefined || time !== undefined) {
-
-            // Convert existing date to YYYY-MM-DD format
-            const existingDate = ride.date
-                .toISOString()
-                .split("T")[0];
-
-            const updatedDate = date ?? existingDate;
-            const updatedTime = time ?? ride.time;
-
-            const rideDateTime = new Date(`${updatedDate}T${updatedTime}`);
-
-            if (isNaN(rideDateTime.getTime())) {
-                return res.status(400).json({
-                    message: "Invalid date or time"
-                });
-            }
-
-            if (rideDateTime <= new Date()) {
-                return res.status(400).json({
-                    message: "Ride date and time must be in the future"
-                });
-            }
-        }
 
         // Update only fields that were actually provided
         if (from !== undefined) {
@@ -343,6 +285,9 @@ const updateRideController = async (req, res) => {
         }
 
         if (date !== undefined) {
+            if (!isCalendarDate(date)) {
+                return res.status(400).json({ message: "Invalid date" });
+            }
             ride.date = date;
         }
 
@@ -358,7 +303,23 @@ const updateRideController = async (req, res) => {
             ride.price = Number(price);
         }
 
-        // Save updated ride
+        // Validate updated date and time
+        await ride.validate();
+        if ((date !== undefined || time !== undefined) &&
+            (!ride.departureAt || ride.departureAt <= new Date())) {
+            return res.status(400).json({ message: "Enter a valid future date and time" });
+        }
+
+        // Recheck the stored ride at write time, including during rescheduling.
+        ride.$where = {
+            status: "active",
+            $expr: { $gt: ["$departureAt", "$$NOW"] }
+        };
+        if (availableSeats !== undefined) {
+            ride.$where.availableSeats = expectedAvailableSeats;
+            ride.$where.passengers = { $size: ride.passengers.length };
+        }
+
         await ride.save();
 
         return res.status(200).json({
@@ -366,12 +327,16 @@ const updateRideController = async (req, res) => {
             ride
         });
 
-    } catch (error) {
-        return res.status(500).json({
+    }
+    catch (error) {
+        if (error.name === "DocumentNotFoundError") {
+            return res.status(409).json({ message: "Ride or bookings changed. Refresh the ride and try again." });
+        }
+        return res.status(errorStatus(error)).json({
             message: error.message
         });
     }
-};
+}
 
 const cancelRideController = async (req, res) => {
     const { id } = req.params;
@@ -405,8 +370,8 @@ const cancelRideController = async (req, res) => {
                 throw createHttpError(403, "You are not authorized to cancel this ride");
             }
 
-            if (ride.status !== "active") {
-                throw createHttpError(400, "Only active rides can be canceled");
+            if (ride.status !== "active" || !ride.departureAt || ride.departureAt <= new Date()) {
+                throw createHttpError(400, "Only upcoming active rides can be canceled");
             }
 
             ride.status = "cancelled";
@@ -443,11 +408,93 @@ const cancelRideController = async (req, res) => {
     }
 };
 
+//----------------------------------------------------------------------------
+
+// Radius based searching of rides
+const RADIUS_KM = Number(process.env.SEARCH_RADIUS_KM) || 40;
+const EARTH_KM = 6378.1;
+
+const distanceKm = ([lng1, lat1], [lng2, lat2]) => {
+    const rad = (d) => (d * Math.PI) / 180;
+    const a = Math.sin(rad(lat2 - lat1) / 2) ** 2 +
+        Math.cos(rad(lat1)) * Math.cos(rad(lat2)) *
+        Math.sin(rad(lng2 - lng1) / 2) ** 2;
+    return 2 * EARTH_KM * Math.asin(Math.sqrt(a));
+};
+
+const toPoint = (lng, lat) => {
+    if (!isNumeric(lng) || !isNumeric(lat)) return null;
+    const x = Number(lng), y = Number(lat);
+    return Math.abs(x) <= 180 && Math.abs(y) <= 90 ? [x, y] : null;
+};
+
+const within = (point, radiusKm) => ({
+    $geoWithin: { $centerSphere: [point, radiusKm / EARTH_KM] }
+});
+
+
+const searchRidesController = async (req, res) => {
+    try {
+        const { fromLng, fromLat, toLng, toLat, date, radiusKm = RADIUS_KM } = req.query;
+        if (!isNumeric(radiusKm) || Number(radiusKm) <= 0 || Number(radiusKm) > Math.max(40, RADIUS_KM)) {
+            return res.status(400).json({ message: "Invalid search radius" });
+        }
+        const start = toPoint(fromLng, fromLat);
+        const end = toPoint(toLng, toLat);
+
+        if ((!start && !end) || (!start && (fromLng !== undefined || fromLat !== undefined)) ||
+            (!end && (toLng !== undefined || toLat !== undefined))) {
+            return res.status(400).json({ message: "Provide valid coordinates for each selected location" });
+        }
+
+        const filter = {
+            status: "active",
+            availableSeats: { $gt: 0 },
+            departureAt: { $gt: new Date() }
+        };
+        if (start) filter["from.location"] = within(start, Number(radiusKm));
+        if (end) filter["destination.location"] = within(end, Number(radiusKm));
+
+        const error = applySeatAndPriceFilters(filter, req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        if (date !== undefined) {
+            if (!isCalendarDate(date)) {
+                return res.status(400).json({ message: "Invalid date" });
+            }
+            const dayStart = new Date(`${date}T00:00:00+05:30`);
+            filter.departureAt.$gte = dayStart;
+            filter.departureAt.$lt = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+        }
+
+        const found = await rideModel
+            .find(filter)
+            .populate("creator", "name username")
+            .lean();
+
+        const rides = found
+            .map((ride) => {
+                const startKm = start ? distanceKm(start, ride.from.location.coordinates) : undefined;
+                const endKm = end ? distanceKm(end, ride.destination.location.coordinates) : undefined;
+                return { ...ride, startKm, endKm };
+            })
+            .sort((a, b) =>
+                ((a.startKm ?? 0) + (a.endKm ?? 0)) - ((b.startKm ?? 0) + (b.endKm ?? 0)) ||
+                a.departureAt - b.departureAt
+            );
+
+        return res.status(200).json({ count: rides.length, rides });
+    } catch (error) {
+        return res.status(errorStatus(error)).json({ message: error.message });
+    }
+};
+
 module.exports = {
     createRideController,
     getAllRidesController,
     getMyRidesController,
     getRideByIdController,
     updateRideController,
-    cancelRideController
+    cancelRideController,
+    searchRidesController
 }

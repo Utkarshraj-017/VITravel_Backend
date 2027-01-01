@@ -8,7 +8,7 @@ const bookingModel = require("../models/booking.model");
 const getChatMembership = async (rideId, userId) => {
     const ride = await rideModel
         .findById(rideId)
-        .select("_id creator status date time");
+        .select("_id creator status departureAt");
 
     if (!ride) {
         return {
@@ -24,23 +24,9 @@ const getChatMembership = async (rideId, userId) => {
         .findById(userId)
         .select("_id isBlacklisted");
 
-    if (!user || user.isBlacklisted || ride.status !== "active") {
-        return {
-            found: true,
-            allowed: false,
-            rideStatus: ride.status,
-            bookingStatus: null,
-            role: null
-        };
-    }
-
-    // The status job normally completes expired rides. This check also closes
-    // the small window before the next job run.
-    const rideDateTime = new Date(
-        `${ride.date.toISOString().split("T")[0]}T${ride.time}`
-    );
-
-    if (Number.isNaN(rideDateTime.getTime()) || rideDateTime <= new Date()) {
+    // Use the same instant as booking and completion, independent of server timezone.
+    if (!user || user.isBlacklisted || ride.status !== "active" ||
+        !(ride.departureAt > new Date())) {
         return {
             found: true,
             allowed: false,

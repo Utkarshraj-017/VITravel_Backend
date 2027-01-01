@@ -13,7 +13,7 @@ const startServer = async () => {
         await connectDB();
 
         // 2. Start automatic completion for expired rides.
-        await startRideStatusService();
+        startRideStatusService();
         
         // 3. Verify mail service : no needed as Resend handles this internally
         // await transporter.verify();
