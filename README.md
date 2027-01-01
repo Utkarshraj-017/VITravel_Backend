@@ -19,10 +19,34 @@ https://vitravel-backend.onrender.com
 - Ride creation, search, update, cancellation, and lifecycle completion
 - Atomic booking creation and cancellation with seat updates
 - Chat-session token creation for the separate OueChat service
-- Internal membership validation for OueChat
+- Internal membership checks and a change notification stream for OueChat
+- Authenticated Google Places lookups and proximity search
 
 The frontend must never connect directly to MongoDB. It communicates with
 this API over HTTP and JSON.
+
+## System architecture
+
+The Next.js frontend, this Express API and OueChat deploy independently.
+The ride API owns membership decisions. OueChat owns sockets and messages.
+
+```mermaid
+flowchart LR
+    Web[Next.js frontend] -->|HTTPS JSON| API[Ride API]
+    API -->|Users, rides, bookings, quotas| RideDB[(Ride MongoDB)]
+    RideDB -->|Change streams| API
+    Web -->|Socket.IO and chat token| Chat[OueChat]
+    Chat -->|Membership checks| API
+    API -->|SSE notifications| Chat
+    Chat --> ChatDB[(Chat MongoDB)]
+    API -->|OTP email| Brevo
+    API -->|Server key| Places[Places API New]
+    Web -->|Browser key| Embed[Maps Embed API]
+    Web -->|Navigation link| Maps[Google Maps]
+```
+
+See [authentication](#authentication-api), [ride search](#nearby-ride-search),
+[bookings](#booking-api) and [chat](#ouechat-integration) for the request flows.
 
 ## Technology and runtime requirements
 
@@ -34,9 +58,10 @@ this API over HTTP and JSON.
 - Brevo REST API for email OTP delivery
 - `express-rate-limit` for OTP and login limits
 
-MongoDB must support replica-set transactions. MongoDB Atlas supports this by
-default. A local MongoDB deployment must be configured as a replica set for
-booking and cancellation transactions to work.
+Use a MongoDB replica set or sharded cluster supporting multi-document
+transactions and database change streams. For local development, a single-node
+replica set is sufficient. The API database user needs permission to watch
+changes on the ride database as well as read and write application records.
 
 ## Project structure
 
@@ -61,25 +86,34 @@ VITravel_Backend/
 │   ├── models/
 │   │   ├── booking.model.js
 │   │   ├── emailVerification.model.js
+│   │   ├── passwordReset.model.js
+│   │   ├── placeSchema.js
 │   │   ├── ride.model.js
 │   │   └── user.model.js
 │   ├── routes/
 │   │   ├── auth.routes.js
 │   │   ├── booking.routes.js
 │   │   ├── chat.routes.js
+│   │   ├── places.routes.js
 │   │   ├── ride.routes.js
 │   │   └── user.routes.js
 │   └── services/
+│       ├── chatEvents.service.js
 │       ├── chatMembership.service.js
 │       ├── otpAuth.service.js
+│       ├── passwordReset.service.js
+│       ├── places.service.js
 │       └── rideStatus.service.js
+├── test/
+├── compose.yaml
+├── Dockerfile
 ├── server.js
 ├── package.json
 └── README.md
 ```
 
 `server.js` loads environment variables, connects to MongoDB, starts the
-expired-ride completion service, and starts Express. `src/app.js` configures
+ride maintenance loop, and starts Express without waiting for its first pass. `src/app.js` configures
 middleware and mounts the API route groups.
 
 ## Configuration
@@ -195,6 +229,22 @@ Common statuses:
 ## Authentication API
 
 Authentication routes are mounted under `/api/auth`.
+
+```mermaid
+sequenceDiagram
+    participant Web as Frontend
+    participant API as Ride API
+    participant Mail as Brevo
+    Web->>API: POST send-otp
+    API->>Mail: Send verification code
+    Web->>API: POST verify-otp
+    Web->>API: POST register with verified email
+    Web->>API: POST login
+    API-->>Web: HTTP-only token cookie
+    Web->>API: Authenticated requests with credentials
+    Web->>API: POST logout
+    API-->>Web: Clear cookie and invalidate issued tokens
+```
 
 ### Send registration OTP
 
