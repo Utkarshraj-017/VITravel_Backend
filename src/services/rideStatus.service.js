@@ -2,75 +2,78 @@ const rideModel = require("../models/ride.model");
 const bookingModel = require("../models/booking.model");
 const mongoose = require("mongoose");
 
-// Move expired active rides to completed. The status condition prevents
-// cancelled rides from being overwritten as completed.
+const BATCH_SIZE = 100;
+
 const completeExpiredRides = async () => {
-    const now = new Date();
-    const expiredRides = await rideModel
-        .find({ status: "active", departureAt: { $lte: now } })
-        .select("_id")
-        .lean();
-
-    if (expiredRides.length === 0) {
-        return { modifiedCount: 0, bookingModifiedCount: 0 };
-    }
-
+    const expired = { status: "active", departureAt: { $lte: new Date() } };
     const session = await mongoose.startSession();
-    let completedRideCount = 0;
-    let completedBookingCount = 0;
+    const totals = { modifiedCount: 0, bookingModifiedCount: 0 };
 
     try {
-        await session.withTransaction(async () => {
-            // withTransaction can retry, so reset the counters each attempt
-            completedRideCount = 0;
-            completedBookingCount = 0;
+        while (true) {
+            // Read and update in one snapshot. A conflicting write retries the batch.
+            const batch = await session.withTransaction(async () => {
+                const rides = await rideModel.find(expired).select("_id")
+                    .limit(BATCH_SIZE).session(session).lean();
+                if (!rides.length) return null;
 
-            for (const { _id } of expiredRides) {
-                // rechecking departureAt skips rides rescheduled meanwhile
-                const completedRide = await rideModel.findOneAndUpdate(
-                    { _id, status: "active", departureAt: { $lte: now } },
-                    { $set: { status: "completed" } },
-                    { new: true, session }
+                const ids = { $in: rides.map(ride => ride._id) };
+                const update = { $set: { status: "completed" } };
+                const result = await rideModel.updateMany(
+                    { ...expired, _id: ids }, update, { session }
                 );
-
-                if (!completedRide) continue;
-
-                const bookingUpdate = await bookingModel.updateMany(
-                    { ride: _id, status: "confirmed" },
-                    { $set: { status: "completed" } },
-                    { session }
+                const bookings = await bookingModel.updateMany(
+                    { ride: ids, status: "confirmed" }, update, { session }
                 );
+                return {
+                    modifiedCount: result.modifiedCount,
+                    bookingModifiedCount: bookings.modifiedCount
+                };
+            });
 
-                completedRideCount += 1;
-                completedBookingCount += bookingUpdate.modifiedCount;
-            }
-        });
+            if (!batch) break;
+            totals.modifiedCount += batch.modifiedCount;
+            totals.bookingModifiedCount += batch.bookingModifiedCount;
+            if (batch.modifiedCount < BATCH_SIZE) break;
+        }
+        return totals;
     } finally {
         await session.endSession();
     }
-
-    if (completedRideCount > 0) {
-        console.log(`${completedRideCount} ride(s) marked as completed`);
-    }
-
-    return {
-        modifiedCount: completedRideCount,
-        bookingModifiedCount: completedBookingCount
-    };
 };
 
-// Start the periodic status check after the database connection is ready.
-const startRideStatusService = async () => {
-    await completeExpiredRides();
+// Only remove temporary Google points. A TTL index would delete the entire ride.
+async function clearExpiredCoordinates() {
+    const now = new Date();
+    for (const field of ["from", "destination"]) {
+        await rideModel.updateMany(
+            { [field + ".coordinatesExpireAt"]: { $lte: now }, [field + ".location"]: { $exists: true } },
+            { $unset: { [field + ".location"]: 1 } },
+            { timestamps: false }
+        );
+    }
+}
 
-    // Run once per minute. The immediate run above also handles rides that
-    // expired while the server was offline.
-    const interval = setInterval(() => {
-        completeExpiredRides().catch((error) => {
+// Run immediately in the background so a backlog cannot delay HTTP startup.
+const startRideStatusService = () => {
+    let running = false;
+    const run = async () => {
+        if (running) return;
+        running = true;
+        try {
+            await clearExpiredCoordinates().catch(error => {
+                console.error("Failed to clear expired coordinates:", error);
+            });
+            await completeExpiredRides();
+        } catch (error) {
             console.error("Failed to complete expired rides:", error);
-        });
-    }, 60 * 1000);
+        } finally {
+            running = false;
+        }
+    };
 
+    void run();
+    const interval = setInterval(run, 60 * 1000);
     // The HTTP server keeps the process alive; this avoids the timer alone
     // preventing graceful process shutdown in scripts and tests.
     interval.unref?.();
@@ -80,5 +83,6 @@ const startRideStatusService = async () => {
 
 module.exports = {
     completeExpiredRides,
-    startRideStatusService
+    startRideStatusService,
+    clearExpiredCoordinates
 };
