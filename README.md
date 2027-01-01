@@ -426,6 +426,51 @@ from normal user queries by the model and are never returned by these routes.
 
 Ride routes are mounted under `/api/rides` and require authentication.
 
+### Google Maps configuration
+
+Use separate API keys for the two deployments. Never expose the backend key to
+the browser. No key is needed for the external Google Maps navigation link.
+
+| Deployment | Variable | Purpose |
+| --- | --- | --- |
+| Backend | `GOOGLE_PLACES_API_KEY` | Server key restricted to Places API (New). Restrict to backend egress IPs where supported. |
+| Frontend | `NEXT_PUBLIC_GOOGLE_MAPS_EMBED_KEY` | Browser key restricted to Maps Embed API and the frontend website origins. Set before building. |
+| Backend | `PLACES_AUTOCOMPLETE_LIMIT` | Optional shared autocomplete cap. Default and maximum 9000. |
+| Backend | `PLACES_DETAILS_LIMIT` | Optional shared Place Details Essentials cap. Default and maximum 9000. |
+
+Set either limit to 0 to stop that request type. Both limits count attempts
+over today and the previous 32 UTC days. Each Google request must first reserve
+a slot with a majority-acknowledged MongoDB write. Errors and aborted requests
+consume their slots. All replicas must share the same database and preserve
+the `places_usage` collection across deployments. No browser-side Places,
+Dynamic Maps or Routes API requests are required.
+
+Before enabling either Places endpoint, check [Google pricing](https://developers.google.com/maps/billing-and-pricing/pricing)
+and usage across the billing account. Reduce both limits to leave room for
+existing usage and other projects, including deployments using another database.
+These counters cannot enforce Google account-wide billing limits. Do not reuse
+the server key elsewhere. Set provider quotas where available and monitor usage.
+
+The authenticated endpoints accept JSON via POST. Start with
+`/api/places/autocomplete` using an input of at least three characters and
+a fresh UUID sessionToken. For `/api/places/details`, send the selected
+place ID as input with the same token. Start a new session after selection.
+No Google requests are made for ride listings, bookings or proximity queries.
+
+New Google coordinates expire after 29 days. Keep the background worker running
+to remove them. The ride and place IDs remain available for navigation.
+Reselect an expired place to include it in proximity searches again.
+Review [Places usage policies](https://developers.google.com/maps/documentation/places/web-service/policies)
+for attribution and retention before deploying.
+
+### Nearby ride search
+
+`GET /api/rides/search?fromLng=77&fromLat=23&toLng=78&toLat=24&radiusKm=5`
+accepts either or both complete coordinate pairs. Both endpoints must match
+when both are provided. The frontend defaults to 5 km and allows 2–40 km.
+Price, date and minimum seats work as on the general listing. Results include
+straight-line distances in km (`startKm`, `endKm`) for the selected endpoints.
+
 ### Create a ride
 
 ```http
@@ -436,8 +481,8 @@ Request body:
 
 ```json
 {
-  "from": "VIT Bhopal",
-  "destination": "Bhopal Railway Station",
+  "from": { "placeId": "example-from", "label": "VIT Bhopal", "location": { "type": "Point", "coordinates": [77, 23] } },
+  "destination": { "placeId": "example-destination", "label": "Bhopal Railway Station", "location": { "type": "Point", "coordinates": [78, 23] } },
   "date": "2027-08-01",
   "time": "10:30",
   "availableSeats": 3,
@@ -445,6 +490,7 @@ Request body:
 }
 ```
 
+Pass through the coordinatesExpireAt timestamp for Places results. Coordinates use longitude first.
 All fields are required. `availableSeats` and `price` must be greater than
 zero at creation. Source and destination cannot be the same. The combined
 date and time must be in the future.
@@ -484,8 +530,8 @@ Success: `200`
         "name": "Test User",
         "username": "testuser"
       },
-      "from": "VIT Bhopal",
-      "destination": "Bhopal Railway Station",
+      "from": { "placeId": "example-from", "label": "VIT Bhopal", "location": { "type": "Point", "coordinates": [77, 23] } },
+      "destination": { "placeId": "example-destination", "label": "Bhopal Railway Station", "location": { "type": "Point", "coordinates": [78, 23] } },
       "date": "2027-08-01T00:00:00.000Z",
       "time": "10:30",
       "availableSeats": 3,
@@ -524,18 +570,19 @@ The creator may update any supplied field:
 
 ```json
 {
-  "from": "VIT Bhopal",
-  "destination": "Airport",
+  "from": { "placeId": "example-from", "label": "VIT Bhopal", "location": { "type": "Point", "coordinates": [77, 23] } },
+  "destination": { "placeId": "example-airport", "label": "Airport", "location": { "type": "Point", "coordinates": [77.3, 23.3] } },
   "date": "2027-08-02",
   "time": "11:00",
   "availableSeats": 4,
+  "expectedAvailableSeats": 3,
   "price": 120
 }
 ```
 
 Only active rides can be updated. A new date/time must be in the future,
-price must be greater than zero, and available seats cannot be reduced below
-the number of existing passengers.
+price must be greater than zero, and seat changes require the original
+`expectedAvailableSeats` count. Omit unchanged fields.
 
 Success: `200`
 
