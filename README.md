@@ -127,7 +127,13 @@ MONGODB_URI=<mongodb-connection-string>
 JWT_SECRET=<long-random-jwt-secret>
 EMAIL_USER=<sender-email-address>
 BREVO_API_KEY=<brevo-api-key>
-FRONTEND_URL=http://localhost:5173
+FRONTEND_URL=http://localhost:3000
+SEARCH_RADIUS_KM=40
+
+# Optional Places integration. These example limits are lower than the defaults.
+GOOGLE_PLACES_API_KEY=<server-key>
+PLACES_AUTOCOMPLETE_LIMIT=500
+PLACES_DETAILS_LIMIT=500
 
 # These two values must match the corresponding values in OueChat.
 CHAT_TOKEN_SECRET=<shared-chat-token-secret>
@@ -136,24 +142,29 @@ CHAT_SERVICE_SECRET=<shared-chat-service-secret>
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `NODE_ENV` | No | Uses production cookie/CORS behavior when set to `production`. |
+| `NODE_ENV` | No | Uses production cookie settings when set to `production`. |
 | `PORT` | No | Express port. Defaults to `5000`. |
 | `MONGODB_URI` | Yes | MongoDB connection string for ride application data. |
 | `JWT_SECRET` | Yes | Signs and verifies ride-application JWTs. |
 | `EMAIL_USER` | Yes for OTP | Sender address used by Brevo. |
 | `BREVO_API_KEY` | Yes for OTP | Brevo API credential used to send OTP emails. |
-| `FRONTEND_URL` | Production | Exact frontend origin allowed by CORS in production. |
+| `FRONTEND_URL` | Set explicitly | Single origin allowed by credentialed CORS. |
+| `SEARCH_RADIUS_KM` | No | Default search radius in km. Use a positive number. |
+| `GOOGLE_PLACES_API_KEY` | Places integration | Server key for both Places routes. |
+| `PLACES_AUTOCOMPLETE_LIMIT` | No | Autocomplete budget over 33 UTC days. |
+| `PLACES_DETAILS_LIMIT` | No | Separate details budget over the same window. |
 | `CHAT_TOKEN_SECRET` | Chat integration | Shared with OueChat to sign and verify chat tokens. |
 | `CHAT_SERVICE_SECRET` | Chat integration | Shared with OueChat for internal membership requests. |
 
-`FRONTEND_URL` is one origin, including scheme, host, and port. During
-development, `http://localhost:3000` and `http://localhost:5173` are allowed
-in addition to the configured origin. Credentialed requests are enabled.
+Set `FRONTEND_URL` to the exact browser origin, including scheme and any
+nonstandard port, without a path or trailing slash. Express uses a single
+origin in every environment and defaults to `http://localhost:5173` if unset.
+For the Next.js development server use `http://localhost:3000` on both APIs.
 
 ## Install and run
 
 ```powershell
-npm install
+npm ci
 npm run dev
 ```
 
@@ -188,6 +199,29 @@ Response:
 ```text
 VITravels Backend Running
 ```
+
+### Docker Compose
+
+Create the backend `.env` first. Use a MongoDB address reachable from the
+container. Compose starts only the API and its in-process maintenance loop.
+
+```sh
+docker compose config --quiet
+docker compose up --build -d backend
+docker compose logs --tail=50 backend
+```
+
+The container listens on port `5000`. Compose maps host `PORT` (default
+`5000`) to that port. For example, `PORT=5100` exposes the API at
+`http://localhost:5100`. Update both clients' backend URLs accordingly.
+
+### Automated tests
+
+Run `npm test` after installing dependencies. The Node test suites cover
+chat tokens, membership checks, change notifications, Places budgets and
+failures, ride edits, search filters, completion and coordinate cleanup.
+The tests use isolated fixtures and mocks. Run the deployment checks below
+against a staging environment to verify external integrations.
 
 ## Request and response conventions
 
@@ -867,7 +901,7 @@ The chat token expires after five minutes and contains the following claims:
 
 It is signed with `CHAT_TOKEN_SECRET`. The `name` claim is the trusted sender
 display name that OueChat includes with each chat message. Never expose
-`CHAT_TOKEN_SECRET` to the frontend or place it in a `VITE_*` variable.
+`CHAT_TOKEN_SECRET` to the frontend or place it in a `NEXT_PUBLIC_*` variable.
 
 The previous endpoint remains available temporarily for compatibility:
 
@@ -980,7 +1014,7 @@ the OueChat repository's `README.md`.
 - Passwords are stored hashed and excluded from normal user queries with
   `select: false`.
 - Never put `JWT_SECRET`, `MONGODB_URI`, Brevo credentials, or chat secrets in
-  frontend `VITE_*` variables.
+  frontend `NEXT_PUBLIC_*` variables.
 - CORS and frontend button visibility are not authorization. Backend
   middleware and services perform the actual checks.
 - Use HTTPS in production.
@@ -991,10 +1025,14 @@ The frontend is a separate project. Configure its API base URL using an
 environment variable:
 
 ```env
-VITE_API_URL=http://localhost:5000
+NEXT_PUBLIC_BACKEND_API=http://localhost:5000
+NEXT_PUBLIC_OUECHAT_URL=http://localhost:4000
+NEXT_PUBLIC_GOOGLE_MAPS_EMBED_KEY=<website-restricted-embed-key>
 ```
 
-For cookie authentication, use:
+Set these in the Next.js project before building. The backend URL is the
+origin without `/api`. Use `const API_URL = process.env.NEXT_PUBLIC_BACKEND_API`
+in the frontend examples. For cookie authentication, use:
 
 ```js
 fetch(`${API_URL}/api/auth/login`, {
@@ -1013,15 +1051,37 @@ chat token in a URL or persist it longer than needed.
 
 ## Deployment checklist
 
-1. Set all required environment variables in the deployment platform.
-2. Use a MongoDB deployment that supports transactions.
-3. Set `NODE_ENV=production`.
-4. Set `FRONTEND_URL` to the exact deployed frontend origin.
-5. Expose the deployed API base URL to the frontend as `VITE_API_URL`.
-6. Configure matching `CHAT_TOKEN_SECRET` and `CHAT_SERVICE_SECRET` in both
-   this backend and OueChat.
-7. Configure OueChat's `RIDE_BACKEND_URL` to this backend's base URL.
-8. Verify `GET /` and the authenticated API routes after deployment.
+1. Configure each deployment separately. Use a transaction-capable MongoDB
+   replica set or cluster, verify change stream access and preserve `places_usage`.
+   Check that existing rides have a valid `departureAt` and the indexes defined
+   in `src/models/ride.model.js` before switching traffic.
+2. Set `NODE_ENV=production` on the API. Check the HTTPS origin, cookie flow
+   and proxy topology. Express trusts one proxy hop for client IP detection.
+3. Configure OueChat with its own `CHAT_MONGODB_URI`, `PORT`, `FRONTEND_URL`
+   and `RIDE_BACKEND_URL` (API origin without `/api`). Match `CHAT_TOKEN_SECRET`
+   and `CHAT_SERVICE_SECRET` across both servers. Allow long-lived SSE and
+   WebSocket connections. `CHAT_MEMBERSHIP_RECHECK_INTERVAL_MS` controls the
+   periodic OueChat check (default `15000`).
+4. Verify website restrictions on the Embed key, server restrictions on the
+   Places key and both usage budgets. Build the frontend with the deployed
+   URLs from [Frontend integration](#frontend-integration).
+5. Coordinate releases. Make the ride API endpoints available before enabling
+   the OueChat listener and new frontend flows. Older clients that always
+   submit `availableSeats` without `expectedAvailableSeats` receive `400`
+   even on price edits. Refresh stale clients and confirm the edited payload.
+
+### Staging smoke test
+
+- Check `GET /`, then log in from the deployed frontend and call `GET /api/user/me`
+  with credentials. The root endpoint alone does not verify integrations.
+- With a test organizer, select two places, create a future ride, verify map
+  rendering and test a nearby search. Places requests consume the configured budget.
+- Use a second account to book the last seat. Verify a stale seat edit returns
+  `409` and a price-only edit preserves the booking.
+- Exchange chat messages, refresh the session, then cancel the booking.
+  Confirm the passenger loses chat access and the seat becomes available.
+  Check the SSE stream for heartbeats if revocation is delayed.
+- Remove test data and check logs for maintenance, database and chat errors.
 
 ## Current limitations and implementation notes
 
@@ -1030,4 +1090,3 @@ chat token in a URL or persist it longer than needed.
 - The current ride routes use `/api/rides/ride` for creation and
   `/api/rides/rides/:id` for detail, update, and cancellation. Frontend code
   must use these exact paths.
-- The automated tests use Node's built-in test runner with `npm test`.
