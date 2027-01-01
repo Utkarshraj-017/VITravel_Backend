@@ -513,6 +513,40 @@ Reselect an expired place to include it in proximity searches again.
 Review [Places usage policies](https://developers.google.com/maps/documentation/places/web-service/policies)
 for attribution and retention before deploying.
 
+#### Places requests
+
+```mermaid
+sequenceDiagram
+    participant Web as Frontend
+    participant API as Ride API
+    participant Google as Places API
+    Web->>API: POST autocomplete with input and sessionToken
+    API->>Google: Predict after reserving quota
+    Google-->>API: Place IDs and labels
+    API-->>Web: suggestions
+    Web->>API: POST details with selected ID and same token
+    API->>Google: Request id and location after reserving quota
+    API-->>Web: placeId, location, coordinatesExpireAt
+    Web->>API: Create ride with label and details for each endpoint
+```
+
+Example body for `POST /api/places/autocomplete`:
+
+```json
+{
+  "input": "Bhopal Junction",
+  "sessionToken": "75a47f30-9d03-41e0-8961-307b32154d61"
+}
+```
+
+Autocomplete accepts 3–200 characters and returns `suggestions` containing
+`placeId` and `label`. For `POST /api/places/details`, replace `input` with
+the selected `placeId`. Merge its response with the original suggestion label.
+Both routes require authentication and share a per-user limit of 30 requests
+per minute per API instance. Handle `400` for invalid input, `429` for rate
+or usage limits and `503` for missing configuration or an unavailable dependency.
+Responses use `Cache-Control: no-store`.
+
 ### Nearby ride search
 
 `GET /api/rides/search?fromLng=77&fromLat=23&toLng=78&toLat=24&radiusKm=5`
@@ -520,6 +554,12 @@ accepts either or both complete coordinate pairs. Both endpoints must match
 when both are provided. The frontend defaults to 5 km and allows 2–40 km.
 Price, date and minimum seats work as on the general listing. Results include
 straight-line distances in km (`startKm`, `endKm`) for the selected endpoints.
+
+MongoDB uses `2dsphere` indexes on both location fields. Results sort by
+the sum of the requested distances, then by departure. An incomplete coordinate
+pair or invalid radius returns `400`. The API defaults to `SEARCH_RADIUS_KM`
+(40 km if unset) and accepts positive radii up to the larger of 40 km and
+the configured default. Date filters on this route use the IST calendar day.
 
 ### Create a ride
 
@@ -540,7 +580,7 @@ Request body:
 }
 ```
 
-Pass through the coordinatesExpireAt timestamp for Places results. Coordinates use longitude first.
+Pass through the `coordinatesExpireAt` timestamp for Places results. Coordinates use longitude first.
 All fields are required. `availableSeats` and `price` must be greater than
 zero at creation. Source and destination cannot be the same. The combined
 date and time must be in the future.
@@ -565,7 +605,8 @@ maxPrice=<maximum>
 ```
 
 The endpoint returns only active rides with more than zero available seats.
-Expired rides are also filtered out using their `date` and `time` fields.
+Only future `departureAt` values match. Results sort by departure.
+`from` and `destination` match case-insensitive literal text in the place labels.
 
 Success: `200`
 
@@ -632,7 +673,10 @@ The creator may update any supplied field:
 
 Only active rides can be updated. A new date/time must be in the future,
 price must be greater than zero, and seat changes require the original
-`expectedAvailableSeats` count. Omit unchanged fields.
+`expectedAvailableSeats` count. Omit unchanged fields. A seat count of zero
+is valid on edits. A missing or invalid original count returns `400`.
+A stale seat count returns `409`. Reload the ride before retrying so a price
+edit cannot overwrite a new booking. A price-only update needs only `price`.
 
 Success: `200`
 
@@ -670,14 +714,45 @@ Ride status values are `active`, `completed`, and `cancelled`.
 
 Booking status values are `confirmed`, `completed`, and `cancelled`.
 
-The ride-status service runs immediately at startup and then every 60 seconds.
-It marks expired active rides as `completed` and their confirmed bookings as
-`completed`. The service rechecks the original date/time and active status in
-its update, so a rescheduled ride is not incorrectly completed.
+The ride model combines `date` and `time` as Indian Standard Time
+(UTC+05:30) and stores the instant in indexed `departureAt`. Booking,
+editing and chat access check departure even between maintenance runs.
+
+```mermaid
+flowchart TD
+    Run[Startup or 60-second tick] --> Clear[Unset expired pickup and destination points]
+    Clear --> Select[Select up to 100 due active rides]
+    Select -->|Batch found| Complete[Complete rides and confirmed bookings in one transaction]
+    Complete -->|Full batch| Select
+    Complete -->|Partial batch| Wait[Wait for next tick]
+    Select -->|No rides| Wait
+```
+
+Each API process skips overlapping runs. Coordinate cleanup removes only the
+expired endpoint's `location`, preserving labels, IDs and the ride. A cleanup
+error is logged and completion still runs. Completion checks both active status
+and `departureAt` when writing. A failed run can retry on the next tick.
 
 ## Booking API
 
 Booking routes are mounted under `/api/bookings` and require authentication.
+
+```mermaid
+sequenceDiagram
+    participant Web as Frontend
+    participant API as Ride API
+    participant DB as MongoDB
+    Web->>API: POST /api/bookings/create
+    API->>DB: Begin transaction and check ride and booking
+    API->>DB: Reserve one available seat and add passenger
+    alt Seat reserved
+        API->>DB: Create or reactivate booking and commit
+        API-->>Web: 201 with booking
+    else No seat available
+        API->>DB: Abort transaction
+        API-->>Web: 400 ride unavailable
+    end
+```
 
 ### Create or rebook a ride
 
@@ -753,7 +828,7 @@ Success: `200`
 
 OueChat is a separate chat microservice with its own server and MongoDB. The
 ride backend does not create chat messages or access the chat database. It
-only authenticates users, verifies ride membership, and issues chat tokens.
+authenticates users, checks membership, issues tokens and streams changes.
 
 ### Create a chat session
 
@@ -844,6 +919,49 @@ This endpoint is protected by `CHAT_SERVICE_SECRET` and is intended only for
 server-to-server communication. The two chat secrets must match between this
 backend and OueChat.
 
+### Internal membership event stream
+
+```http
+GET /api/chat/membership/events
+Accept: text/event-stream
+x-chat-service-secret: <CHAT_SERVICE_SECRET>
+```
+
+Keep the service secret on the servers. The API watches committed changes
+to rides, bookings and users. Each SSE `data:` line carries a recheck hint
+with `rideId`, `userId`, both identifiers, or an empty object for a full check.
+A hint alone does not revoke access. The authoritative check requires an
+existing, unblocked user and an active, future ride where the user is the
+creator or has a confirmed booking.
+
+```mermaid
+sequenceDiagram
+    participant Web as Frontend
+    participant Chat as OueChat
+    participant API as Ride API
+    participant DB as MongoDB
+    Chat->>API: Open authenticated SSE stream
+    Web->>API: POST /api/chat/session
+    API-->>Web: Five-minute chat token
+    Web->>Chat: Connect with token and join ride
+    Chat->>API: Validate membership
+    API-->>Chat: Allow or deny
+    DB-->>API: Booking, ride or blacklist change
+    API-->>Chat: SSE recheck hint
+    Chat->>API: Revalidate affected subscriptions
+    API-->>Chat: Current membership
+    opt Access lost
+        Chat-->>Web: Leave room and emit chat_access_revoked
+    end
+```
+
+Deploy the matching OueChat listener to consume these events. It opens one
+stream per instance, checks subscriptions on reconnect and rechecks periodically
+(default 15 seconds). It also checks recipients before delivering messages.
+The API sends heartbeat comments every 15 seconds. The listener aborts after
+45 seconds without data and retries after 5 seconds. Configure proxies to
+forward the stream without buffering. There is no event replay.
+
 For the complete OueChat Socket.IO contract and deployment instructions, see
 the OueChat repository's `README.md`.
 
@@ -909,8 +1027,6 @@ chat token in a URL or persist it longer than needed.
 
 - The API has no global error handler mounted; route controllers return their
   own `{ message }` error responses.
-- Ride date and time are stored in separate fields. The combined value is
-  parsed using the server's local time zone.
 - The current ride routes use `/api/rides/ride` for creation and
   `/api/rides/rides/:id` for detail, update, and cancellation. Frontend code
   must use these exact paths.
