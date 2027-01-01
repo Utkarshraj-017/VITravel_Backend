@@ -12,7 +12,21 @@ const createHttpError = (statusCode, message) => {
 
 // Validating placeSchema (google maps location)
 const isPlace = (p) =>
-    Boolean(p?.placeId && p?.label && p?.location?.coordinates?.length === 2);
+    Boolean(p?.placeId && p?.label && p?.location?.coordinates?.length === 2 &&
+        (p.coordinatesExpireAt === undefined || new Date(p.coordinatesExpireAt) > new Date()));
+
+// Check before Mongoose can normalize an impossible day into the next month.
+const isCalendarDate = value => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+};
+
+const isNumeric = value =>
+    (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) &&
+    Number.isFinite(Number(value));
+
+const isPrice = value => isNumeric(value) && Number(value) > 0;
 
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -34,8 +48,11 @@ const createRideController = async (req, res) => {
 
         // validating the required fields
         const seats = Number(availableSeats);
-        if (!Number.isInteger(seats) || seats < 1 || !(Number(price) > 0)) {
+        if (!Number.isInteger(seats) || seats < 1 || !isPrice(price)) {
             return res.status(400).json({ message: "Invalid seats or price" });
+        }
+        if (!isCalendarDate(date)) {
+            return res.status(400).json({ message: "Invalid date" });
         }
         if (!isPlace(from) || !isPlace(destination)) {
             return res.status(400).json({ message: "Select source and destination from the suggestions" });
@@ -66,12 +83,31 @@ const createRideController = async (req, res) => {
 
 //--------------------------------------------------------------------
 
+function applySeatAndPriceFilters(filter, { availableSeats, minPrice, maxPrice }) {
+    if (availableSeats !== undefined) {
+        const seats = Number(availableSeats);
+        if (!isNumeric(availableSeats) || !Number.isSafeInteger(seats) || seats < 0) {
+            return "Available seats must be a non-negative whole number";
+        }
+        filter.availableSeats.$gte = seats;
+    }
+    if (minPrice !== undefined || maxPrice !== undefined) {
+        const invalid = value => value !== undefined && (!isNumeric(value) || Number(value) < 0);
+        if (invalid(minPrice) || invalid(maxPrice) || Number(minPrice) > Number(maxPrice)) {
+            return "Invalid price range";
+        }
+        filter.price = {};
+        if (minPrice !== undefined) filter.price.$gte = Number(minPrice);
+        if (maxPrice !== undefined) filter.price.$lte = Number(maxPrice);
+    }
+}
+
 const getAllRidesController = async (req, res) => {
     try {
 
         // 1. Get optional filters from req.query
         // any parameters not provided will be undefined 
-        const { from, destination, date, availableSeats, minPrice, maxPrice } = req.query;
+        const { from, destination, date } = req.query;
 
         const filter = {
             status: "active",
@@ -83,48 +119,19 @@ const getAllRidesController = async (req, res) => {
         if (destination) filter["destination.label"] = { $regex: escapeRegex(destination), $options: "i" };
 
 
-        if (availableSeats !== undefined) {
-            const minimumSeats = Number(availableSeats);
+        const error = applySeatAndPriceFilters(filter, req.query);
+        if (error) return res.status(400).json({ message: error });
 
-            if (!Number.isFinite(minimumSeats) || minimumSeats < 0) {
-                return res.status(400).json({
-                    message: "Available seats must be a non-negative number"
-                });
+        if (date !== undefined) {
+            if (!isCalendarDate(date)) {
+                return res.status(400).json({ message: "Invalid date" });
             }
-
-            filter.availableSeats = {
-                // Active ride listings must always have at least one seat,
-                // even when the requested minimum is zero.
-                $gt: 0,
-                $gte: minimumSeats
-            };
-        }
-
-        if (minPrice || maxPrice) {
-            filter.price = {};
-
-            if (minPrice) {
-                filter.price.$gte = Number(minPrice);
-            }
-
-            if (maxPrice) {
-                filter.price.$lte = Number(maxPrice);
-            }
-        }
-
-        // Date filter
-        if (date) {
             const startDate = new Date(date);
-            const endDate = new Date(date);
-
-            endDate.setDate(endDate.getDate() + 1);
-
             filter.date = {
                 $gte: startDate,
-                $lt: endDate
+                $lt: new Date(startDate.getTime() + 86400000)
             };
         }
-
 
         const rides = await rideModel
             .find(filter)
@@ -135,7 +142,7 @@ const getAllRidesController = async (req, res) => {
 
     }
     catch (error) {
-        return res.status(500).json({
+        return res.status(errorStatus(error)).json({
             message: error.message
         });
     }
@@ -229,29 +236,30 @@ const updateRideController = async (req, res) => {
             });
         }
 
-        // Only active rides can be updated
-        if (ride.status !== "active") {
+        // Check the original departure before applying any reschedule.
+        if (ride.status !== "active" || !ride.departureAt || ride.departureAt <= new Date()) {
             return res.status(400).json({
-                message: "Only active rides can be updated"
+                message: "Only upcoming active rides can be updated"
             });
         }
 
-        // Validate available seats
-        const requestedAvailableSeats = availableSeats !== undefined
-            ? Number(availableSeats)
-            : undefined;
-
-        if (availableSeats !== undefined &&
-            (availableSeats === null || availableSeats === "" ||
-                !Number.isInteger(requestedAvailableSeats) || requestedAvailableSeats < 0)) {
-            return res.status(400).json({
-                message: "Available seats must be a non-negative whole number"
-            });
+        const { expectedAvailableSeats } = req.body;
+        const requestedAvailableSeats = Number(availableSeats);
+        if (availableSeats !== undefined) {
+            if (!isNumeric(availableSeats) || !Number.isSafeInteger(requestedAvailableSeats) ||
+                requestedAvailableSeats < 0 || !Number.isSafeInteger(expectedAvailableSeats) ||
+                expectedAvailableSeats < 0) {
+                return res.status(400).json({
+                    message: "Provide both availableSeats and expectedAvailableSeats as non-negative whole numbers"
+                });
+            }
+            if (ride.availableSeats !== expectedAvailableSeats) {
+                return res.status(409).json({ message: "Seat availability changed. Refresh the ride and try again." });
+            }
         }
-
 
         // Validate price
-        if (price !== undefined && (isNaN(Number(price)) || Number(price) <= 0)) {
+        if (price !== undefined && !isPrice(price)) {
             return res.status(400).json({
                 message: "Price must be greater than 0"
             });
@@ -277,6 +285,9 @@ const updateRideController = async (req, res) => {
         }
 
         if (date !== undefined) {
+            if (!isCalendarDate(date)) {
+                return res.status(400).json({ message: "Invalid date" });
+            }
             ride.date = date;
         }
 
@@ -291,10 +302,6 @@ const updateRideController = async (req, res) => {
         if (price !== undefined) {
             ride.price = Number(price);
         }
-        // prevent end moment updation 
-        if (availableSeats !== undefined) {
-            ride.$where = { passengers: { $size: ride.passengers.length } };
-        }
 
         // Validate updated date and time
         await ride.validate();
@@ -303,7 +310,16 @@ const updateRideController = async (req, res) => {
             return res.status(400).json({ message: "Enter a valid future date and time" });
         }
 
-        // Save updated ride
+        // Recheck the stored ride at write time, including during rescheduling.
+        ride.$where = {
+            status: "active",
+            $expr: { $gt: ["$departureAt", "$$NOW"] }
+        };
+        if (availableSeats !== undefined) {
+            ride.$where.availableSeats = expectedAvailableSeats;
+            ride.$where.passengers = { $size: ride.passengers.length };
+        }
+
         await ride.save();
 
         return res.status(200).json({
@@ -314,7 +330,7 @@ const updateRideController = async (req, res) => {
     }
     catch (error) {
         if (error.name === "DocumentNotFoundError") {
-            return res.status(409).json({ message: "Bookings changed, please try again" });
+            return res.status(409).json({ message: "Ride or bookings changed. Refresh the ride and try again." });
         }
         return res.status(errorStatus(error)).json({
             message: error.message
@@ -354,8 +370,8 @@ const cancelRideController = async (req, res) => {
                 throw createHttpError(403, "You are not authorized to cancel this ride");
             }
 
-            if (ride.status !== "active") {
-                throw createHttpError(400, "Only active rides can be canceled");
+            if (ride.status !== "active" || !ride.departureAt || ride.departureAt <= new Date()) {
+                throw createHttpError(400, "Only upcoming active rides can be canceled");
             }
 
             ride.status = "cancelled";
@@ -407,39 +423,46 @@ const distanceKm = ([lng1, lat1], [lng2, lat2]) => {
 };
 
 const toPoint = (lng, lat) => {
-    if (!lng || !lat) return null;
+    if (!isNumeric(lng) || !isNumeric(lat)) return null;
     const x = Number(lng), y = Number(lat);
     return Math.abs(x) <= 180 && Math.abs(y) <= 90 ? [x, y] : null;
 };
 
-const within = (point) => ({
-    $geoWithin: { $centerSphere: [point, RADIUS_KM / EARTH_KM] }
+const within = (point, radiusKm) => ({
+    $geoWithin: { $centerSphere: [point, radiusKm / EARTH_KM] }
 });
 
 
 const searchRidesController = async (req, res) => {
     try {
-        const { fromLng, fromLat, toLng, toLat, date } = req.query;
+        const { fromLng, fromLat, toLng, toLat, date, radiusKm = RADIUS_KM } = req.query;
+        if (!isNumeric(radiusKm) || Number(radiusKm) <= 0 || Number(radiusKm) > Math.max(40, RADIUS_KM)) {
+            return res.status(400).json({ message: "Invalid search radius" });
+        }
         const start = toPoint(fromLng, fromLat);
         const end = toPoint(toLng, toLat);
 
-        if (!start || !end) {
-            return res.status(400).json({ message: "Select source and destination" });
+        if ((!start && !end) || (!start && (fromLng !== undefined || fromLat !== undefined)) ||
+            (!end && (toLng !== undefined || toLat !== undefined))) {
+            return res.status(400).json({ message: "Provide valid coordinates for each selected location" });
         }
 
         const filter = {
             status: "active",
             availableSeats: { $gt: 0 },
-            departureAt: { $gt: new Date() },
-            "from.location": within(start),
-            "destination.location": within(end)
+            departureAt: { $gt: new Date() }
         };
+        if (start) filter["from.location"] = within(start, Number(radiusKm));
+        if (end) filter["destination.location"] = within(end, Number(radiusKm));
 
-        if (date) {
-            const dayStart = new Date(`${date}T00:00:00+05:30`);
-            if (Number.isNaN(dayStart.getTime())) {
+        const error = applySeatAndPriceFilters(filter, req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        if (date !== undefined) {
+            if (!isCalendarDate(date)) {
                 return res.status(400).json({ message: "Invalid date" });
             }
+            const dayStart = new Date(`${date}T00:00:00+05:30`);
             filter.departureAt.$gte = dayStart;
             filter.departureAt.$lt = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
         }
@@ -451,12 +474,12 @@ const searchRidesController = async (req, res) => {
 
         const rides = found
             .map((ride) => {
-                const startKm = distanceKm(start, ride.from.location.coordinates);
-                const endKm = distanceKm(end, ride.destination.location.coordinates);
+                const startKm = start ? distanceKm(start, ride.from.location.coordinates) : undefined;
+                const endKm = end ? distanceKm(end, ride.destination.location.coordinates) : undefined;
                 return { ...ride, startKm, endKm };
             })
             .sort((a, b) =>
-                (a.startKm + a.endKm) - (b.startKm + b.endKm) ||
+                ((a.startKm ?? 0) + (a.endKm ?? 0)) - ((b.startKm ?? 0) + (b.endKm ?? 0)) ||
                 a.departureAt - b.departureAt
             );
 
